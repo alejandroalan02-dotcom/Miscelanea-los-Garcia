@@ -1,0 +1,50 @@
+# Despertador de Supabase — Miscelánea Los García
+# Hace una consulta pequeña a la base de datos dos veces por semana para que
+# Supabase no pause el proyecto gratis por inactividad (lo pausa a los 7 días).
+# Una vez al mes guarda un archivo de registro en el repositorio, porque GitHub
+# apaga los programas automáticos de repositorios sin movimiento por 60 días.
+
+name: Despertador Supabase
+
+on:
+  schedule:
+    - cron: "17 14 * * 1,4"   # lunes y jueves, 8:17 a. m. hora del centro de México
+  workflow_dispatch:           # botón para correrlo a mano
+
+permissions:
+  contents: write
+
+jobs:
+  despertar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Consultar la base de datos
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "Faltan los secretos SUPABASE_URL o SUPABASE_KEY en GitHub."; exit 1
+          fi
+          codigo=$(curl -s -o respuesta.txt -w "%{http_code}" \
+            "${SUPABASE_URL%/}/rest/v1/productos?select=id&limit=1" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY")
+          echo "Respuesta de Supabase: $codigo"
+          cat respuesta.txt; echo
+          if [ "$codigo" -ge 400 ]; then
+            echo "Supabase respondió con error. Si dice que el proyecto está pausado, restáurenlo en supabase.com."; exit 1
+          fi
+
+      - name: Mantener activo el repositorio (una vez al mes)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%d)" -le 4 ]; then
+            git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" repo
+            cd repo
+            date -u +"Último despertar: %Y-%m-%d %H:%M UTC" > .despertador.txt
+            git config user.name "despertador"
+            git config user.email "despertador@users.noreply.github.com"
+            git add .despertador.txt
+            git commit -m "Despertador: mantener activo" && git push || echo "Sin cambios"
+          fi
