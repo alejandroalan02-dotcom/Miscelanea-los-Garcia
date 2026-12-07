@@ -1,7 +1,10 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import hashlib
+import html
+import time
 import bcrypt
 from supabase import create_client, Client
 
@@ -15,6 +18,16 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+# Hora de la tienda (el servidor de Streamlit vive en UTC, 6 horas adelante)
+ZONA_MX = ZoneInfo("America/Mexico_City")
+
+def ahora():
+    return datetime.now(ZONA_MX)
+
+def esc(texto):
+    """Limpia textos de la base de datos antes de meterlos en HTML."""
+    return html.escape(str(texto if texto is not None else ""))
+
 # ================================================================
 # CREDENCIALES SEGURAS
 # ================================================================
@@ -25,11 +38,13 @@ except (FileNotFoundError, KeyError) as e:
     st.error(f"⚠️ Credencial faltante en st.secrets: {e}")
     st.stop()
 
-@st.cache_resource(ttl=3600)
-def conectar_supabase():
-    return create_client(SUPABASE_URL, SUPABASE_KEY)
+# La conexión se guarda por URL y llave: si cambias la llave en Secrets,
+# se crea una conexión nueva en lugar de seguir usando la vieja.
+@st.cache_resource
+def conectar_supabase(url, key):
+    return create_client(url, key)
 
-supabase: Client = conectar_supabase()
+supabase: Client = conectar_supabase(SUPABASE_URL, SUPABASE_KEY)
 
 # ================================================================
 # ESTILOS — TEMA OSCURO PROFESIONAL "COMMAND CENTER"
@@ -488,16 +503,31 @@ def obtener_productos():
 def invalidar_cache():
     obtener_productos.clear()
 
-def registrar_auditoria(producto_id, producto_nombre, tipo, cantidad, usuario, detalle=""):
-    supabase.table("movimientos").insert({
+def registrar_auditoria(producto_id, producto_nombre, tipo, cantidad, usuario, detalle="", precio=None):
+    fila = {
         "producto_id": producto_id,
         "producto_nombre": producto_nombre,
         "tipo": tipo,
         "cantidad": float(cantidad),
         "usuario": usuario,
         "detalle": detalle,
-        "fecha": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    }).execute()
+        "fecha": ahora().strftime("%Y-%m-%d %H:%M:%S")
+    }
+    if precio is not None:
+        fila["precio_unitario"] = float(precio)
+    try:
+        supabase.table("movimientos").insert(fila).execute()
+    except Exception as e:
+        # Si todavía no existe la columna precio_unitario, se guarda sin precio.
+        if "precio_unitario" in str(e) and "precio_unitario" in fila:
+            fila.pop("precio_unitario")
+            supabase.table("movimientos").insert(fila).execute()
+        else:
+            raise
+
+def nombre_ocupado(nombre, excluir_id=None):
+    res = supabase.table("productos").select("id").eq("nombre", nombre).execute()
+    return any(int(r["id"]) != excluir_id for r in (res.data or []))
 
 def agregar_producto(nombre, precio, unidad_medida, alerta_stock, usuario):
     res = supabase.table("productos").insert({
@@ -512,9 +542,8 @@ def agregar_producto(nombre, precio, unidad_medida, alerta_stock, usuario):
                         f"Precio: ${precio:.2f} | Unidad: {unidad_medida} | Alerta: {alerta_stock:g}")
     invalidar_cache()
 
-def modificar_producto(producto_id, nombre_viejo, nombre_nuevo, precio_viejo, precio_nuevo,
+def modificar_producto(producto_id, nombre_viejo, nombre_nuevo_up, precio_viejo, precio_nuevo,
                        unidad_vieja, unidad_nueva, alerta_vieja, alerta_nueva, usuario):
-    nombre_nuevo_up = nombre_nuevo.strip().upper()
     supabase.table("productos").update({
         "nombre": nombre_nuevo_up,
         "precio_venta": float(precio_nuevo),
@@ -536,16 +565,45 @@ def modificar_producto(producto_id, nombre_viejo, nombre_nuevo, precio_viejo, pr
         registrar_auditoria(producto_id, nombre_nuevo_up, "Modificación", 0, usuario, " | ".join(detalles))
     invalidar_cache()
 
-def registrar_movimiento(producto_id, nombre, tipo, cantidad, usuario):
-    res_actual = supabase.table("productos").select("stock").eq("id", producto_id).execute()
-    stock_real = float(res_actual.data[0]["stock"])
+_SIN_FUNCION = object()
 
-    if tipo == "Salida (Venta)" and cantidad > stock_real:
-        return False, stock_real  
+def _ajustar_stock_atomico(producto_id, delta):
+    """Suma o resta existencias en un solo paso dentro de la base de datos.
+    Devuelve el stock nuevo, None si no alcanzó, o _SIN_FUNCION si falta la función SQL."""
+    try:
+        res = supabase.rpc("ajustar_stock", {"p_id": int(producto_id), "p_delta": float(delta)}).execute()
+    except Exception as e:
+        texto = str(e)
+        if "ajustar_stock" in texto or "PGRST202" in texto or "Could not find the function" in texto:
+            return _SIN_FUNCION
+        raise
+    dato = res.data
+    if isinstance(dato, list):
+        dato = dato[0] if dato else None
+    if isinstance(dato, dict):
+        dato = next(iter(dato.values()), None)
+    return None if dato is None else float(dato)
 
-    nuevo_stock = (stock_real + cantidad) if tipo == "Entrada" else (stock_real - cantidad)
-    supabase.table("productos").update({"stock": float(nuevo_stock)}).eq("id", producto_id).execute()
-    registrar_auditoria(producto_id, nombre, tipo, cantidad, usuario)
+def _stock_actual(producto_id):
+    res = supabase.table("productos").select("stock").eq("id", producto_id).execute()
+    return float(res.data[0]["stock"] or 0) if res.data else 0.0
+
+def registrar_movimiento(producto_id, nombre, tipo, cantidad, usuario, precio):
+    delta = cantidad if tipo == "Entrada" else -cantidad
+    nuevo_stock = _ajustar_stock_atomico(producto_id, delta)
+
+    if nuevo_stock is _SIN_FUNCION:
+        # Respaldo por si aún no se crea la función en Supabase (método anterior).
+        stock_real = _stock_actual(producto_id)
+        if tipo == "Salida (Venta)" and cantidad > stock_real:
+            return False, stock_real
+        nuevo_stock = stock_real + delta
+        supabase.table("productos").update({"stock": float(nuevo_stock)}).eq("id", producto_id).execute()
+    elif nuevo_stock is None:
+        return False, _stock_actual(producto_id)
+
+    registrar_auditoria(producto_id, nombre, tipo, cantidad, usuario,
+                        precio=precio if tipo == "Salida (Venta)" else None)
     invalidar_cache()
     return True, nuevo_stock
 
@@ -554,12 +612,25 @@ def eliminar_producto(producto_id, nombre, usuario):
     registrar_auditoria(producto_id, nombre, "Eliminación", 0, usuario, "Producto borrado del sistema")
     invalidar_cache()
 
+def selector_producto(df, etiqueta, key):
+    """Lista de productos que elige por ID (así dos nombres iguales no se confunden)."""
+    ids = df["id"].astype(int).tolist()
+    nombres = dict(zip(ids, df["nombre"]))
+    repetidos = df["nombre"].value_counts()
+    def mostrar(pid):
+        n = nombres[pid]
+        return f"{n}  ·  #{pid}" if repetidos.get(n, 0) > 1 else n
+    pid = st.selectbox(etiqueta, ids, format_func=mostrar, key=key)
+    return pid, df.loc[df["id"].astype(int) == pid].iloc[0]
+
 # ================================================================
 # ESTADO DE SESIÓN
 # ================================================================
 if "usuario_actual" not in st.session_state:
     st.session_state["usuario_actual"] = None
     st.session_state["rol_actual"] = None
+st.session_state.setdefault("intentos", 0)
+st.session_state.setdefault("bloqueo_hasta", 0.0)
 
 # ================================================================
 # PANTALLA DE LOGIN
@@ -582,20 +653,28 @@ if st.session_state["usuario_actual"] is None:
             user_input = st.text_input("Usuario", placeholder="tu_usuario")
             pass_input = st.text_input("Contraseña", type="password", placeholder="••••••••")
             submit_login = st.form_submit_button(
-                "Ingresar al Sistema →", type="primary", use_container_width=True
+                "Ingresar al Sistema →", type="primary", width="stretch"
             )
 
             if submit_login:
-                if not user_input.strip() or not pass_input:
+                espera = st.session_state["bloqueo_hasta"] - time.time()
+                if espera > 0:
+                    st.error(f"Demasiados intentos. Espera {int(espera) + 1} segundos.")
+                elif not user_input.strip() or not pass_input:
                     st.error("Ingresa usuario y contraseña.")
                 else:
                     with st.spinner("Verificando acceso..."):
                         usuario_db = verificar_login(user_input.strip().lower(), pass_input)
                     if usuario_db:
+                        st.session_state["intentos"] = 0
                         st.session_state["usuario_actual"] = usuario_db["username"]
                         st.session_state["rol_actual"] = usuario_db["rol"]
                         st.rerun()
                     else:
+                        st.session_state["intentos"] += 1
+                        if st.session_state["intentos"] >= 5:
+                            st.session_state["bloqueo_hasta"] = time.time() + 60
+                            st.session_state["intentos"] = 0
                         st.error("❌ Usuario o contraseña incorrectos.")
 
 # ================================================================
@@ -611,8 +690,8 @@ else:
         icono_rol = "👑" if es_admin else "🧑‍💼"
         st.markdown(f"""
             <div class="user-card">
-                <span class="name">{icono_rol} {usuario_sesion.capitalize()}</span>
-                <span class="role">{rol_sesion}</span>
+                <span class="name">{icono_rol} {esc(usuario_sesion.capitalize())}</span>
+                <span class="role">{esc(rol_sesion)}</span>
             </div>
         """, unsafe_allow_html=True)
 
@@ -635,12 +714,12 @@ else:
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.markdown("---")
-        if st.button("🚪 Cerrar Sesión", use_container_width=True):
+        if st.button("🚪 Cerrar Sesión", width="stretch"):
             st.session_state.clear()
             st.rerun()
 
         st.markdown(
-            f'<div class="version-footer">🏪 Los García · v3.0<br>{datetime.now().strftime("%d/%m/%Y")}</div>',
+            f'<div class="version-footer">🏪 Los García · v3.1<br>{ahora().strftime("%d/%m/%Y")}</div>',
             unsafe_allow_html=True
         )
 
@@ -657,8 +736,8 @@ else:
     emoji_p, titulo_p = titulos.get(menu, ("", menu))
     st.markdown(f"""
         <div class="page-header">
-            <h2 style="margin:0; color:#e6edf3;">{emoji_p} {titulo_p}</h2>
-            <span class="page-badge">{rol_sesion}</span>
+            <h2 style="margin:0; color:#e6edf3;">{emoji_p} {esc(titulo_p)}</h2>
+            <span class="page-badge">{esc(rol_sesion)}</span>
         </div>
         <hr>
     """, unsafe_allow_html=True)
@@ -667,6 +746,7 @@ else:
     df_productos = obtener_productos()
     if not df_productos.empty:
         df_productos["alerta_stock"] = df_productos["alerta_stock"].fillna(5)
+        df_productos["stock"] = df_productos["stock"].fillna(0)
 
     # ============================================================
     # 1. VER INVENTARIO
@@ -691,13 +771,16 @@ else:
             st.markdown("<br>", unsafe_allow_html=True)
 
             busqueda = st.text_input("🔍 Filtrar producto...", placeholder="Escribe parte del nombre")
+            solo_bajos = st.toggle("Mostrar solo los que hay que surtir")
 
             df_v = df_productos.copy()
             if busqueda.strip():
-                df_v = df_v[df_v["nombre"].str.contains(busqueda.strip().upper(), na=False)]
+                df_v = df_v[df_v["nombre"].str.contains(busqueda.strip().upper(), na=False, regex=False)]
 
             df_v["_stock"] = df_v["stock"].astype(float)
             df_v["_alerta"] = df_v["alerta_stock"].astype(float)
+            if solo_bajos:
+                df_v = df_v[df_v["_stock"] <= df_v["_alerta"]]
             df_v["precio_venta"] = df_v["precio_venta"].apply(lambda x: f"${float(x):,.2f}")
 
             def fmt_stock(row):
@@ -707,21 +790,24 @@ else:
                 badge = "  🔴 BAJO" if val <= lim else "  ✅"
                 return f"{val:g} {unid}{badge}"
 
-            df_v["stock_fmt"] = df_v.apply(fmt_stock, axis=1)
-            df_show = df_v[["nombre", "precio_venta", "stock_fmt", "unidad_medida", "_stock", "_alerta"]].copy()
-            df_show.columns = ["Producto", "Precio Unitario", "Stock Actual", "Se vende por", "_s", "_a"]
+            if df_v.empty:
+                st.info("No hay productos con ese filtro.")
+            else:
+                df_v["stock_fmt"] = df_v.apply(fmt_stock, axis=1)
+                df_show = df_v[["nombre", "precio_venta", "stock_fmt", "unidad_medida", "_stock", "_alerta"]].copy()
+                df_show.columns = ["Producto", "Precio Unitario", "Stock Actual", "Se vende por", "_s", "_a"]
 
-            def resaltar(row):
-                if row["_s"] <= row["_a"]:
-                    return ["background-color:rgba(239,68,68,0.10);color:#fca5a5;font-weight:700"] * len(row)
-                return [""] * len(row)
+                def resaltar(row):
+                    if row["_s"] <= row["_a"]:
+                        return ["background-color:rgba(239,68,68,0.10);color:#fca5a5;font-weight:700"] * len(row)
+                    return [""] * len(row)
 
-            st.dataframe(
-                df_show.style.apply(resaltar, axis=1),
-                use_container_width=True,
-                hide_index=True,
-                column_config={"_s": None, "_a": None}
-            )
+                st.dataframe(
+                    df_show.style.apply(resaltar, axis=1),
+                    width="stretch",
+                    hide_index=True,
+                    column_config={"_s": None, "_a": None}
+                )
 
             if bajo_stock_n > 0:
                 st.warning(f"⚠️ **{bajo_stock_n} producto(s)** tienen stock igual o por debajo del mínimo.")
@@ -733,20 +819,22 @@ else:
     # ============================================================
     elif menu == "📦 Registrar Movimiento":
         if not df_productos.empty:
+            # El producto se elige FUERA del formulario para que la existencia,
+            # la unidad y el paso de la cantidad se actualicen al momento.
+            pid, datos = selector_producto(df_productos, "Producto", "mov_producto")
+            stock_ui = float(datos["stock"])
+            unidad   = datos.get("unidad_medida", "Pieza") or "Pieza"
+            es_kilo  = unidad == "Kilo"
+            sufijo   = "kg" if es_kilo else "pz"
+            alerta_v = float(datos.get("alerta_stock", 5))
+            precio_v = float(datos["precio_venta"])
+
+            if stock_ui <= alerta_v:
+                st.warning(f"⚠️ Stock bajo: **{stock_ui:g} {sufijo}** (mínimo configurado: {alerta_v:g}) · Precio: ${precio_v:,.2f}")
+            else:
+                st.info(f"📦 Stock disponible: **{stock_ui:g} {sufijo}** · Precio: ${precio_v:,.2f}")
+
             with st.form("form_movimiento"):
-                producto_sel = st.selectbox("Producto", df_productos["nombre"])
-                datos = df_productos.loc[df_productos["nombre"] == producto_sel].iloc[0]
-                stock_ui = float(datos["stock"])
-                unidad   = datos.get("unidad_medida", "Pieza")
-                sufijo   = "kg" if unidad == "Kilo" else "pz"
-                paso     = 0.25 if unidad == "Kilo" else 1.0
-                alerta_v = float(datos.get("alerta_stock", 5))
-
-                if stock_ui <= alerta_v:
-                    st.warning(f"⚠️ Stock bajo: **{stock_ui:g} {sufijo}** (mínimo configurado: {alerta_v:g})")
-                else:
-                    st.info(f"📦 Stock disponible: **{stock_ui:g} {sufijo}**")
-
                 tipo_ui = st.radio(
                     "Tipo de movimiento",
                     ["📤 Salida (Venta)", "📥 Entrada (Resurtir)"],
@@ -760,26 +848,32 @@ else:
 
                 cantidad = st.number_input(
                     f"Cantidad ({sufijo})",
-                    min_value=0.01 if unidad == "Kilo" else 1.0,
-                    step=paso,
-                    value=paso
+                    min_value=0.01 if es_kilo else 1.0,
+                    step=0.25 if es_kilo else 1.0,
+                    value=0.25 if es_kilo else 1.0,
+                    key=f"cantidad_{unidad}"
                 )
 
-                if st.form_submit_button("✅ Confirmar Movimiento", type="primary", use_container_width=True):
+                if st.form_submit_button("✅ Confirmar Movimiento", type="primary", width="stretch"):
                     with st.spinner("Procesando..."):
                         ok, stock_nuevo = registrar_movimiento(
-                            int(datos["id"]), producto_sel, tipo_bd, cantidad, usuario_sesion
+                            pid, datos["nombre"], tipo_bd, cantidad, usuario_sesion, precio_v
                         )
                     if ok:
-                        accion = "Venta" if tipo_bd == "Salida (Venta)" else "Entrada"
-                        st.success(
-                            f"✅ **{accion}** de {cantidad:g} {sufijo} registrada. "
-                            f"Stock nuevo: **{stock_nuevo:g} {sufijo}**"
-                        )
+                        if tipo_bd == "Salida (Venta)":
+                            st.success(
+                                f"✅ **Venta** de {cantidad:g} {sufijo} por **${cantidad * precio_v:,.2f}**. "
+                                f"Stock nuevo: **{stock_nuevo:g} {sufijo}**"
+                            )
+                        else:
+                            st.success(
+                                f"✅ **Entrada** de {cantidad:g} {sufijo} registrada. "
+                                f"Stock nuevo: **{stock_nuevo:g} {sufijo}**"
+                            )
                     else:
                         st.error(
-                            f"❌ Stock insuficiente al momento de guardar. "
-                            f"Disponible: **{stock_nuevo:g} {sufijo}**. Recarga e intenta de nuevo."
+                            f"❌ No hay suficiente existencia. "
+                            f"Disponible: **{stock_nuevo:g} {sufijo}**."
                         )
         else:
             st.warning("Primero agrega productos al inventario.")
@@ -789,10 +883,9 @@ else:
     # ============================================================
     elif menu == "✏️ Modificar Producto":
         if not df_productos.empty:
-            producto_sel = st.selectbox("Selecciona el producto a modificar", df_productos["nombre"])
-            datos = df_productos.loc[df_productos["nombre"] == producto_sel].iloc[0]
+            pid, datos = selector_producto(df_productos, "Selecciona el producto a modificar", "mod_producto")
 
-            with st.form("form_modificar"):
+            with st.form(f"form_modificar_{pid}"):
                 nuevo_nombre = st.text_input("Nombre del producto", value=datos["nombre"])
 
                 c1, c2, c3 = st.columns(3)
@@ -801,7 +894,7 @@ else:
                         "Precio de venta ($)", min_value=0.0, value=float(datos["precio_venta"]), step=0.5
                     )
                 with c2:
-                    unidad_actual = datos.get("unidad_medida", "Pieza")
+                    unidad_actual = datos.get("unidad_medida", "Pieza") or "Pieza"
                     nueva_unidad = st.selectbox(
                         "Se vende por:", ["Pieza", "Kilo"], index=0 if unidad_actual == "Pieza" else 1
                     )
@@ -811,14 +904,17 @@ else:
                         "Alerta stock mínimo", min_value=0.0, value=alerta_actual, step=1.0
                     )
 
-                if st.form_submit_button("💾 Guardar Cambios", type="primary", use_container_width=True):
-                    if not nuevo_nombre.strip():
+                if st.form_submit_button("💾 Guardar Cambios", type="primary", width="stretch"):
+                    nombre_up = nuevo_nombre.strip().upper()
+                    if not nombre_up:
                         st.error("El nombre no puede estar vacío.")
+                    elif nombre_ocupado(nombre_up, excluir_id=pid):
+                        st.error(f"❌ Ya existe otro producto llamado **{nombre_up}**.")
                     else:
                         with st.spinner("Guardando cambios..."):
                             modificar_producto(
-                                int(datos["id"]),
-                                datos["nombre"], nuevo_nombre,
+                                pid,
+                                datos["nombre"], nombre_up,
                                 float(datos["precio_venta"]), nuevo_precio,
                                 unidad_actual, nueva_unidad,
                                 alerta_actual, nueva_alerta,
@@ -833,7 +929,7 @@ else:
     # 4. NUEVO PRODUCTO
     # ============================================================
     elif menu == "➕ Nuevo Producto":
-        with st.form("form_nuevo_prod"):
+        with st.form("form_nuevo_prod", clear_on_submit=False):
             nombre = st.text_input("Nombre del producto", placeholder="Ej: REFRESCO COLA 600ML")
 
             c1, c2, c3 = st.columns(3)
@@ -844,27 +940,25 @@ else:
             with c3:
                 alerta_stock = st.number_input("Avisar si stock baja de:", min_value=0.0, value=5.0, step=1.0)
 
-            if st.form_submit_button("🚀 Registrar Producto", type="primary", use_container_width=True):
-                if not nombre.strip():
+            if st.form_submit_button("🚀 Registrar Producto", type="primary", width="stretch"):
+                nombre_up = nombre.strip().upper()
+                if not nombre_up:
                     st.error("El nombre del producto no puede estar vacío.")
+                elif precio <= 0:
+                    st.error("Pon el precio de venta (mayor a $0).")
+                elif nombre_ocupado(nombre_up):
+                    st.error(f"❌ **{nombre_up}** ya está registrado. Búscalo en Modificar Producto.")
                 else:
-                    if precio == 0:
-                        st.warning("⚠️ Registrando producto con precio $0.00. ¿Es correcto?")
                     with st.spinner("Guardando producto..."):
-                        agregar_producto(
-                            nombre.strip().upper(), precio,
-                            unidad_medida, alerta_stock, usuario_sesion
-                        )
-                    st.success(f"✅ **'{nombre.strip().upper()}'** agregado al inventario con stock inicial 0.")
+                        agregar_producto(nombre_up, precio, unidad_medida, alerta_stock, usuario_sesion)
+                    st.success(f"✅ **'{nombre_up}'** agregado al inventario con stock inicial 0.")
 
     # ============================================================
     # 5. ELIMINAR PRODUCTO
     # ============================================================
     elif menu == "🗑️ Eliminar Producto":
         if not df_productos.empty:
-            producto_sel = st.selectbox("Selecciona el producto a eliminar", df_productos["nombre"])
-            datos = df_productos.loc[df_productos["nombre"] == producto_sel].iloc[0]
-            prod_id   = int(datos["id"])
+            prod_id, datos = selector_producto(df_productos, "Selecciona el producto a eliminar", "del_producto")
             stock_act = float(datos["stock"])
             sufijo    = "kg" if datos.get("unidad_medida") == "Kilo" else "pz"
             precio_fmt = f"${float(datos['precio_venta']):,.2f}"
@@ -872,21 +966,22 @@ else:
             st.markdown(f"""
                 <div class="danger-card">
                     <div class="title">⚠️ Acción irreversible</div>
-                    <div class="producto">{datos['nombre']}</div>
+                    <div class="producto">{esc(datos['nombre'])}</div>
                     <div class="meta">
                         Stock actual: {stock_act:g} {sufijo} &nbsp;·&nbsp; Precio: {precio_fmt}
                     </div>
                 </div>
             """, unsafe_allow_html=True)
 
-            confirmacion = st.checkbox(f"Confirmo que deseo eliminar permanentemente '{datos['nombre']}'")
+            confirmacion = st.checkbox(f"Confirmo que deseo eliminar permanentemente '{datos['nombre']}'",
+                                       key=f"conf_del_{prod_id}")
             if not confirmacion:
                 st.info("👆 Marca la casilla para habilitar el botón.")
 
             if st.button("🗑️ Eliminar Definitivamente", disabled=not confirmacion, type="primary"):
                 with st.spinner("Eliminando..."):
-                    eliminar_producto(prod_id, producto_sel, usuario_sesion)
-                st.success(f"✅ '{producto_sel}' fue eliminado del inventario.")
+                    eliminar_producto(prod_id, datos["nombre"], usuario_sesion)
+                st.success(f"✅ '{datos['nombre']}' fue eliminado del inventario.")
                 st.rerun()
         else:
             st.warning("No hay productos en el inventario.")
@@ -895,21 +990,22 @@ else:
     # 6. HISTORIAL
     # ============================================================
     elif menu == "📜 Historial":
-        res_h = supabase.table("movimientos").select(
-            "fecha, usuario, tipo, producto_nombre, cantidad, detalle"
-        ).order("id", desc=True).limit(1000).execute()
-
+        res_h = supabase.table("movimientos").select("*").order("id", desc=True).limit(2000).execute()
         df_h = pd.DataFrame(res_h.data) if res_h.data else pd.DataFrame()
 
         if not df_h.empty:
-            df_h["fecha_dt"] = pd.to_datetime(df_h["fecha"])
-            df_h["Año"]      = df_h["fecha_dt"].dt.year.astype(str)
-            df_h["Mes"]      = df_h["fecha_dt"].dt.month.astype(str).str.zfill(2)
-            df_h["Día"]      = df_h["fecha_dt"].dt.day.astype(str).str.zfill(2)
+            if "precio_unitario" not in df_h.columns:
+                df_h["precio_unitario"] = None
+            df_h["fecha_dt"] = pd.to_datetime(df_h["fecha"], errors="coerce")
+            df_h["Año"]      = df_h["fecha_dt"].dt.year.astype("Int64").astype(str)
+            df_h["Mes"]      = df_h["fecha_dt"].dt.month.astype("Int64").astype(str).str.zfill(2)
+            df_h["Día"]      = df_h["fecha_dt"].dt.day.astype("Int64").astype(str).str.zfill(2)
 
+            hoy = ahora()
             f1, f2, f3, f4 = st.columns(4)
             with f1:
-                anio_sel = st.selectbox("Año",  ["Todos"] + sorted(df_h["Año"].unique(),  reverse=True))
+                anios = ["Todos"] + sorted(df_h["Año"].unique(), reverse=True)
+                anio_sel = st.selectbox("Año", anios)
             with f2:
                 mes_sel  = st.selectbox("Mes",  ["Todos"] + sorted(df_h["Mes"].unique()))
             with f3:
@@ -924,17 +1020,42 @@ else:
             if dia_sel  != "Todos": df_f = df_f[df_f["Día"] == dia_sel]
             if tipo_sel != "Todos": df_f = df_f[df_f["tipo"] == tipo_sel]
 
-            st.caption(f"Mostrando **{len(df_f)}** de {len(df_h)} registros")
+            # Corte rápido: lo vendido en lo que está filtrado (solo ventas con precio guardado)
+            ventas = df_f[(df_f["tipo"] == "Salida (Venta)") & df_f["precio_unitario"].notna()]
+            importe = (ventas["cantidad"].astype(float) * ventas["precio_unitario"].astype(float)).sum()
+            hoy_txt = hoy.strftime("%Y-%m-%d")
+            ventas_hoy = df_h[(df_h["tipo"] == "Salida (Venta)") & df_h["precio_unitario"].notna()
+                              & df_h["fecha"].astype(str).str.startswith(hoy_txt)]
+            importe_hoy = (ventas_hoy["cantidad"].astype(float) * ventas_hoy["precio_unitario"].astype(float)).sum()
+            m1, m2 = st.columns(2)
+            with m1: st.metric("💰 Vendido hoy", f"${importe_hoy:,.2f}", f"{len(ventas_hoy)} venta(s)", delta_color="off")
+            with m2: st.metric("💵 Vendido en lo filtrado", f"${importe:,.2f}", f"{len(ventas)} venta(s)", delta_color="off")
 
-            df_mostrar = df_f[["fecha", "usuario", "tipo", "producto_nombre", "cantidad", "detalle"]].rename(columns={
+            st.caption(f"Mostrando **{len(df_f)}** de {len(df_h)} registros. "
+                       "Las ventas anteriores a esta versión no tienen precio guardado.")
+
+            df_f = df_f.copy()
+            df_f["importe"] = df_f.apply(
+                lambda r: float(r["cantidad"]) * float(r["precio_unitario"])
+                if r["tipo"] == "Salida (Venta)" and pd.notna(r["precio_unitario"]) else None, axis=1)
+            df_mostrar = df_f[["fecha", "usuario", "tipo", "producto_nombre", "cantidad",
+                               "precio_unitario", "importe", "detalle"]].rename(columns={
                 "fecha":           "Fecha y Hora",
                 "usuario":         "Usuario",
                 "tipo":            "Acción",
                 "producto_nombre": "Producto",
                 "cantidad":        "Cant.",
+                "precio_unitario": "Precio",
+                "importe":         "Importe",
                 "detalle":         "Detalle",
             })
-            st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
+            st.dataframe(
+                df_mostrar, width="stretch", hide_index=True,
+                column_config={
+                    "Precio":  st.column_config.NumberColumn(format="$%.2f"),
+                    "Importe": st.column_config.NumberColumn(format="$%.2f"),
+                }
+            )
         else:
             st.info("Aún no hay movimientos registrados.")
 
@@ -951,7 +1072,7 @@ else:
             if not df_u.empty:
                 st.dataframe(
                     df_u.rename(columns={"id": "ID", "username": "Usuario", "rol": "Nivel de Acceso"}),
-                    use_container_width=True, hide_index=True
+                    width="stretch", hide_index=True
                 )
             st.markdown("---")
             with st.form("form_nuevo_usuario"):
@@ -993,7 +1114,7 @@ else:
                             st.success(f"✅ Contraseña de '{user_cambiar}' actualizada.")
 
         with tab3:
-            borrables = df_u[df_u["username"] != usuario_sesion]
+            borrables = df_u[df_u["username"] != usuario_sesion] if not df_u.empty else df_u
             if not borrables.empty:
                 st.markdown("<br>", unsafe_allow_html=True)
                 usr_borrar = st.selectbox("Usuario a eliminar", borrables["username"])
@@ -1002,7 +1123,6 @@ else:
                 if not conf_usr:
                     st.info("👆 Marca la casilla para habilitar la eliminación.")
 
-                # Usamos el botón directo sin st.form para evitar el bug visual
                 if st.button("🗑️ Eliminar Usuario", disabled=not conf_usr, type="primary"):
                     with st.spinner("Eliminando..."):
                         uid_borrar = int(borrables.loc[borrables["username"] == usr_borrar, "id"].values[0])
