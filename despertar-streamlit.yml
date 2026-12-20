@@ -1,0 +1,48 @@
+name: Despertar la app de Streamlit
+
+# Abre la app del inventario cada 6 horas como lo haría una persona.
+# Si Streamlit la encuentra dormida, toca el botón azul para despertarla.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  despertar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Instalar el navegador
+        run: |
+          npm install --no-save playwright@1
+          npx playwright install --with-deps chromium
+
+      - name: Abrir la app
+        env:
+          APP_URL: https://inventario-garcia.streamlit.app/
+        run: |
+          cat > abrir.js <<'EOF'
+          const { chromium } = require('playwright');
+          (async () => {
+            const navegador = await chromium.launch();
+            const pagina = await navegador.newPage();
+            await pagina.goto(process.env.APP_URL, { waitUntil: 'domcontentloaded', timeout: 120000 });
+            await pagina.waitForTimeout(10000);
+            const boton = pagina.getByRole('button', { name: /get this app back up/i });
+            if (await boton.count()) {
+              await boton.first().click();
+              console.log('Estaba dormida: se tocó el botón para despertarla.');
+              await pagina.waitForTimeout(90000);
+            } else {
+              console.log('La app ya estaba despierta.');
+              await pagina.waitForTimeout(30000);
+            }
+            console.log('Título de la página: ' + (await pagina.title()));
+            await navegador.close();
+          })().catch((e) => { console.error(e); process.exit(1); });
+          EOF
+          node abrir.js
